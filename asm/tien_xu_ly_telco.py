@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-BÀI TẬP LỚN / ASSIGNMENT GIAI ĐOẠN 1 - MÔN HỌC MÁY CƠ BẢN (ITA202)
+BÀI TẬP LỚN / ASSIGNMENT HOÀN CHỈNH (GIAI ĐOẠN 1 & 2) - MÔN HỌC MÁY CƠ BẢN (ITA202)
 ĐỀ TÀI 11: PHÂN TÍCH HÀNH VI VÀ DỰ BÁO RỜI BỎ DỊCH VỤ CỦA KHÁCH HÀNG (TELCO CUSTOMER CHURN)
 
 Mã nguồn: https://github.com/HOAN31/hoc_may_co_ban
@@ -26,9 +26,14 @@ matplotlib.use("Agg")
 plt.rcParams["font.sans-serif"] = ["DejaVu Sans", "Arial", "Segoe UI"]
 plt.rcParams["axes.unicode_minus"] = False
 
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, GridSearchCV, StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -37,12 +42,14 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
     confusion_matrix,
-    classification_report
+    classification_report,
+    ConfusionMatrixDisplay,
 )
+from joblib import dump, load
 
 def main():
     print("=" * 80)
-    print("ASSIGNMENT 1 - HỌC MÁY CƠ BẢN (ITA202)")
+    print("ASSIGNMENT HOÀN CHỈNH (GIAI ĐOẠN 1 & 2) - HỌC MÁY CƠ BẢN (ITA202)")
     print("ĐỀ TÀI 11: TELCO CUSTOMER CHURN")
     print("=" * 80)
 
@@ -148,8 +155,8 @@ def main():
     )
     print(f"  - Train: {X_train_raw.shape[0]} mẫu (80%) | Test: {X_test_raw.shape[0]} mẫu (20%)")
 
-    X_train = X_train_raw.copy()
-    X_test = X_test_raw.copy()
+    X_train_clipped = X_train_raw.copy()
+    X_test_clipped = X_test_raw.copy()
     outlier_bounds = {}
     for col in num_cols:
         q1 = X_train_raw[col].quantile(0.25)
@@ -160,16 +167,18 @@ def main():
         outlier_bounds[col] = (lower_bound, upper_bound)
         train_outliers = ((X_train_raw[col] < lower_bound) | (X_train_raw[col] > upper_bound)).sum()
         test_outliers = ((X_test_raw[col] < lower_bound) | (X_test_raw[col] > upper_bound)).sum()
-        X_train[col] = X_train_raw[col].clip(lower=lower_bound, upper=upper_bound)
-        X_test[col] = X_test_raw[col].clip(lower=lower_bound, upper=upper_bound)
+        X_train_clipped[col] = X_train_raw[col].clip(lower=lower_bound, upper=upper_bound)
+        X_test_clipped[col] = X_test_raw[col].clip(lower=lower_bound, upper=upper_bound)
         print(
             f"  - {col}: IQR [{lower_bound:.2f}, {upper_bound:.2f}], "
             f"phát hiện {train_outliers} điểm Train và {test_outliers} điểm Test (đã capping)."
         )
 
+    X_train = X_train_clipped.copy()
+    X_test = X_test_clipped.copy()
     scaler_ml = StandardScaler()
-    X_train[num_cols] = scaler_ml.fit_transform(X_train[num_cols])
-    X_test[num_cols] = scaler_ml.transform(X_test[num_cols])
+    X_train[num_cols] = scaler_ml.fit_transform(X_train_clipped[num_cols])
+    X_test[num_cols] = scaler_ml.transform(X_test_clipped[num_cols])
     print("  -> Ngưỡng IQR và StandardScaler chỉ fit trên Train; Test chỉ được transform.")
     for col in num_cols:
         print(f"    + {col:<15}: Mean Train = {X_train[col].mean():.4f}, Std Train = {X_train[col].std():.4f}")
@@ -244,7 +253,8 @@ def main():
     # 8.3 Biểu đồ tương quan đặc trưng
     plt.figure(figsize=(10, 8))
     churn_corr = df_preprocessed.corr()["Churn"].drop("Churn").sort_values()
-    top_corr = pd.concat([churn_corr.head(8), churn_corr.tail(8)]).drop_duplicates()
+    top_corr = pd.concat([churn_corr.head(8), churn_corr.tail(8)])
+    top_corr = top_corr[~top_corr.index.duplicated(keep="first")]
     top_colors = ["#2b5c8f" if x < 0 else "#d9534f" for x in top_corr.values]
 
     plt.barh(top_corr.index, top_corr.values, color=top_colors)
@@ -363,6 +373,194 @@ def main():
     plt.savefig(proof_image_path, dpi=300)
     plt.close()
     print(f"  + Đã xuất ảnh minh chứng kết quả chạy tiền xử lý: {proof_image_path}")
+
+    # -------------------------------------------------------------
+    # GIAI ĐOẠN 2: MÔ HÌNH NÂNG CAO, PIPELINE, GRIDSEARCHCV
+    # (Sử dụng dữ liệu chưa scale X_train_clipped / X_test_clipped và ColumnTransformer
+    #  chỉ chuẩn hóa num_cols một lần duy nhất trong Pipeline để chống Data Leakage & Double-Scaling)
+    # -------------------------------------------------------------
+    print("\n" + "=" * 80)
+    print("GIAI ĐOẠN 2: TỐI ƯU HÓA VÀ ĐÓNG GÓI MÔ HÌNH")
+    print("=" * 80)
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    def build_preprocessor():
+        return ColumnTransformer(
+            transformers=[("scaler", StandardScaler(), num_cols)],
+            remainder="passthrough",
+        )
+
+    print("\n[BƯỚC 6 - CROSS-VALIDATION] Đánh giá mô hình cơ sở bằng 5-Fold CV:")
+    baseline_pipeline = Pipeline([
+        ("preprocessor", build_preprocessor()),
+        ("classifier", LogisticRegression(max_iter=1000, random_state=42)),
+    ])
+    baseline_cv_scores = cross_val_score(
+        baseline_pipeline,
+        X_train_clipped,
+        y_train,
+        cv=cv,
+        scoring="accuracy",
+    )
+    baseline_pipeline.fit(X_train_clipped, y_train)
+    baseline_test_pred = baseline_pipeline.predict(X_test_clipped)
+    baseline_test_acc = accuracy_score(y_test, baseline_test_pred)
+    print("Accuracy mỗi Fold:", np.round(baseline_cv_scores, 4))
+    print(f"Accuracy trung bình 5-Fold: {baseline_cv_scores.mean():.4f}")
+    print(f"Accuracy trên Test (khớp Giai đoạn 1): {baseline_test_acc:.4f}")
+
+    print("\n[BƯỚC 6 - MÔ HÌNH NÂNG CAO] KNN, Decision Tree và Random Forest:")
+    advanced_searches = {}
+
+    knn_pipeline = Pipeline([
+        ("preprocessor", build_preprocessor()),
+        ("classifier", KNeighborsClassifier()),
+    ])
+    knn_params = {
+        "classifier__n_neighbors": [5, 11, 15, 21],
+        "classifier__weights": ["uniform", "distance"],
+    }
+    advanced_searches["KNN"] = GridSearchCV(
+        knn_pipeline,
+        knn_params,
+        cv=cv,
+        scoring="accuracy",
+    )
+
+    tree_pipeline = Pipeline([
+        ("preprocessor", build_preprocessor()),
+        ("classifier", DecisionTreeClassifier(random_state=42)),
+    ])
+    tree_params = {
+        "classifier__max_depth": [3, 5, 7, None],
+        "classifier__min_samples_split": [2, 5, 10],
+        "classifier__criterion": ["gini", "entropy"],
+    }
+    advanced_searches["Decision Tree"] = GridSearchCV(
+        tree_pipeline,
+        tree_params,
+        cv=cv,
+        scoring="accuracy",
+    )
+
+    forest_pipeline = Pipeline([
+        ("preprocessor", build_preprocessor()),
+        ("classifier", RandomForestClassifier(random_state=42)),
+    ])
+    forest_params = {
+        "classifier__n_estimators": [100, 200],
+        "classifier__max_depth": [8, 10, None],
+        "classifier__min_samples_leaf": [2, 5],
+    }
+    advanced_searches["Random Forest"] = GridSearchCV(
+        forest_pipeline,
+        forest_params,
+        cv=cv,
+        scoring="accuracy",
+    )
+
+    cv_results = {
+        "Logistic Regression": float(baseline_cv_scores.mean()),
+    }
+    comparison_results = {
+        "Logistic Regression": float(baseline_test_acc),
+    }
+    print("\nKết quả GridSearchCV (trên dữ liệu chưa scale, Pipeline tự chuẩn hóa trong từng Fold):")
+    for model_name, search in advanced_searches.items():
+        search.fit(X_train_clipped, y_train)
+        y_pred_advanced = search.predict(X_test_clipped)
+        y_prob_advanced = search.predict_proba(X_test_clipped)[:, 1]
+        test_accuracy = accuracy_score(y_test, y_pred_advanced)
+        test_auc = roc_auc_score(y_test, y_prob_advanced)
+        cv_results[model_name] = float(search.best_score_)
+        comparison_results[model_name] = float(test_accuracy)
+        print(
+            f"- {model_name}: CV accuracy = {search.best_score_:.4f}, "
+            f"Test accuracy = {test_accuracy:.4f}, ROC-AUC = {test_auc:.4f}, "
+            f"tham số = {search.best_params_}"
+        )
+
+    # Chọn mô hình tốt nhất dựa trên 5-Fold Cross-Validation Accuracy (không nhìn trộm tập Test)
+    best_model_name = max(cv_results, key=cv_results.get)
+    if best_model_name == "Logistic Regression":
+        best_pipeline = baseline_pipeline
+    else:
+        best_pipeline = advanced_searches[best_model_name].best_estimator_
+
+    best_pred = best_pipeline.predict(X_test_clipped)
+    best_prob = best_pipeline.predict_proba(X_test_clipped)[:, 1]
+
+    best_accuracy = accuracy_score(y_test, best_pred)
+    best_precision = precision_score(y_test, best_pred)
+    best_recall = recall_score(y_test, best_pred)
+    best_f1 = f1_score(y_test, best_pred)
+    best_auc = roc_auc_score(y_test, best_prob)
+
+    print(f"\nMô hình tốt nhất theo 5-Fold CV Accuracy: {best_model_name} (CV = {cv_results[best_model_name]:.4f})")
+    print(f"Đánh giá trên tập Test: Accuracy={best_accuracy:.4f}, Precision={best_precision:.4f}, "
+          f"Recall={best_recall:.4f}, F1={best_f1:.4f}, ROC-AUC={best_auc:.4f}")
+    print(classification_report(
+        y_test,
+        best_pred,
+        target_names=["Ở lại (0)", "Rời mạng (1)"],
+    ))
+
+    # -------------------------------------------------------------
+    # Trực quan hóa so sánh và ma trận nhầm lẫn mô hình cuối
+    # -------------------------------------------------------------
+    fig, axes = plt.subplots(1, 2, figsize=(15.5, 6))
+    names = list(comparison_results.keys())
+    cv_vals = [cv_results[n] for n in names]
+    test_vals = [comparison_results[n] for n in names]
+    x = np.arange(len(names))
+    bar_w = 0.35
+
+    bars_cv = axes[0].bar(x - bar_w / 2, cv_vals, width=bar_w, color="#64748b", label="5-Fold CV Accuracy")
+    test_colors = ["#16a34a" if n == best_model_name else "#2b5c8f" for n in names]
+    bars_test = axes[0].bar(x + bar_w / 2, test_vals, width=bar_w, color=test_colors, label="Test Accuracy")
+
+    axes[0].set_ylim(0.65, 0.875)
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(names, rotation=15)
+    axes[0].set_title("So sánh CV Accuracy & Test Accuracy (Chọn theo CV)", fontweight="bold")
+    axes[0].set_ylabel("Accuracy")
+    axes[0].grid(axis="y", linestyle="--", alpha=0.5)
+    axes[0].legend(loc="upper center", ncol=2, frameon=True)
+    for bar, val in zip(bars_cv, cv_vals):
+        axes[0].text(bar.get_x() + bar.get_width() / 2, val + 0.004, f"{val:.4f}", ha="center", fontsize=8.5, fontweight="bold")
+    for bar, val in zip(bars_test, test_vals):
+        axes[0].text(bar.get_x() + bar.get_width() / 2, val + 0.004, f"{val:.4f}", ha="center", fontsize=8.5, fontweight="bold")
+
+    best_cm = confusion_matrix(y_test, best_pred)
+    ConfusionMatrixDisplay(
+        confusion_matrix=best_cm,
+        display_labels=["Ở lại", "Rời mạng"],
+    ).plot(ax=axes[1], cmap="Blues", values_format="d")
+    axes[1].set_title(f"Ma trận nhầm lẫn - {best_model_name}\n(Test Acc = {best_accuracy:.4f} | ROC-AUC = {best_auc:.4f})", fontweight="bold")
+    plt.tight_layout()
+    comparison_chart_path = os.path.join(
+        "asm",
+        "images",
+        "so_sanh_model_va_confusion_matrix.png",
+    )
+    plt.savefig(comparison_chart_path, dpi=300)
+    plt.close()
+    print(f"  + Đã lưu biểu đồ so sánh mô hình: {comparison_chart_path}")
+
+    # -------------------------------------------------------------
+    # Lưu mô hình cuối và thử tải lại
+    # -------------------------------------------------------------
+    os.makedirs(os.path.join("asm", "models"), exist_ok=True)
+    model_path = os.path.join("asm", "models", "telco_churn_best_model.pkl")
+    dump(best_pipeline, model_path)
+    loaded_pipeline = load(model_path)
+    sample_pred = loaded_pipeline.predict(X_test_clipped.iloc[:5])
+    sample_prob = loaded_pipeline.predict_proba(X_test_clipped.iloc[:5])[:, 1]
+    print(f"\n[BƯỚC 10 - ĐÓNG GÓI] Đã lưu mô hình tại: {model_path}")
+    print("Đã nạp lại mô hình và dự đoán 5 mẫu đầu (dữ liệu chưa scale) của tập Test:")
+    for i, (pred, prob) in enumerate(zip(sample_pred, sample_prob), start=1):
+        print(f"  Mẫu {i}: Churn dự đoán = {int(pred)}, xác suất rời mạng = {prob:.4f}")
 
     print("\n" + "=" * 80)
 
